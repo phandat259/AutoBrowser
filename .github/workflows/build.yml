@@ -1,0 +1,36 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack source
+        run: |
+          echo "a0178ebb4b3b03cff82d33879877312dd129dde8837e0ec161ee277a9b545f81  src.b64" | sha256sum -c -
+          base64 -d src.b64 > src.tar.xz
+          mkdir project && tar -xJf src.tar.xz -C project
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.7"
+      - name: Build APK
+        working-directory: project
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp project/app/build/outputs/apk/debug/app-debug.apk AutoBrowser.apk
+          gh release delete apk --yes --cleanup-tag || true
+          gh release create apk AutoBrowser.apk --title "Auto Browser APK" --notes "Bam vao AutoBrowser.apk de tai ve va cai dat" --target ${{ github.sha }}
