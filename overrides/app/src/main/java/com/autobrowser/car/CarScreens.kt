@@ -245,9 +245,18 @@ class SettingsScreen(
             })
             .addItem(row(
                 "Bàn phím lớn của app: ${if (CarKeyboard.isEnabled(carContext)) "Bật" else "Tắt"}",
-                "Dùng khi xe đứng yên; xe chạy thì tự ẩn",
+                SpeedMonitor.lastStatus,
             ) {
-                CarKeyboard.setEnabled(carContext, !CarKeyboard.isEnabled(carContext)); invalidate()
+                val on = !CarKeyboard.isEnabled(carContext)
+                CarKeyboard.setEnabled(carContext, on)
+                val missing = listOf(SpeedMonitor.PERM_CAR_SPEED, android.Manifest.permission.ACCESS_FINE_LOCATION).filter {
+                    androidx.core.content.ContextCompat.checkSelfPermission(carContext, it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                }
+                if (on && missing.isNotEmpty()) {
+                    toast("Hãy nhìn điện thoại: cho phép Tốc độ xe và Vị trí")
+                    try { carContext.requestPermissions(missing) { _, _ -> invalidate() } } catch (e: Throwable) {}
+                }
+                invalidate()
             })
             .addItem(row("Cỡ chữ: ${store.textZoom}%", "Chạm để đổi") {
                 val i = steps.indexOf(store.textZoom)
