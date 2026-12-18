@@ -18,6 +18,8 @@ jobs:
           echo "c9e1c392906934290d3b5e48e36bcff60b9a8c1ae1717d02bf3d14f999f20c4a  clean.b64" | sha256sum -c -
           base64 -d clean.b64 > src.tar.xz
           mkdir project && tar -xJf src.tar.xz -C project
+          # File sửa lẻ trong thư mục overrides/ được chép đè lên mã nguồn
+          if [ -d overrides ]; then cp -r overrides/. project/; fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
