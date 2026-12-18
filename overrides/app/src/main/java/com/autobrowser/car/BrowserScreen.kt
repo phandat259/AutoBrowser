@@ -11,17 +11,12 @@ import androidx.car.app.CarToast
 import androidx.car.app.Screen
 import androidx.car.app.SurfaceCallback
 import androidx.car.app.SurfaceContainer
-import androidx.car.app.hardware.CarHardwareManager
-import androidx.car.app.hardware.common.CarValue
-import androidx.car.app.hardware.common.OnCarDataAvailableListener
-import androidx.car.app.hardware.info.Speed
 import androidx.car.app.model.Action
 import androidx.car.app.model.ActionStrip
 import androidx.car.app.model.CarIcon
 import androidx.car.app.model.Template
 import androidx.car.app.navigation.model.MessageInfo
 import androidx.car.app.navigation.model.NavigationTemplate
-import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -53,9 +48,9 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
     private val ui = Handler(Looper.getMainLooper())
 
     // ---- Bàn phím lớn của app (chỉ khi xe đứng yên) ----
-    private var speedKnown = false
-    private var moving = false
     private var typeIntoPageTarget = false
+    private var askedPermissions = false
+    private val speed = SpeedMonitor(carContext) { onSpeedChanged() }
     private val keyboard = CarKeyboard(
         onSubmit = { q -> submitTyped(q) },
         onClose = { closeKeyboard() },
@@ -63,7 +58,15 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
 
     /** Mở chỗ gõ chữ: bàn phím lớn của app nếu bật và xe đứng yên, không thì bàn phím Android Auto. */
     private fun openTyping(initial: String, intoPage: Boolean) {
-        if (CarKeyboard.isEnabled(carContext) && speedKnown && !moving) {
+        val enabled = CarKeyboard.isEnabled(carContext)
+        // Chưa biết tốc độ vì thiếu quyền → xin quyền một lần rồi thử lại
+        if (enabled && !speed.known && speed.missingPermissions().isNotEmpty() && !askedPermissions) {
+            askedPermissions = true
+            toast("Hãy nhìn điện thoại: cho phép Tốc độ xe và Vị trí để dùng bàn phím lớn")
+            speed.requestPermissions { openTyping(initial, intoPage) }
+            return
+        }
+        if (enabled && speed.known && !speed.moving) {
             val wv = browser.webView
             val root = wv?.parent as? FrameLayout
             if (wv != null && root != null) {
@@ -75,8 +78,8 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
                 return
             }
         }
-        if (CarKeyboard.isEnabled(carContext) && moving) toast("Xe đang chạy: bàn phím tạm ẩn, hãy dùng Nói")
-        else if (CarKeyboard.isEnabled(carContext) && !speedKnown) toast("Xe chưa gửi tốc độ nên dùng bàn phím Android Auto")
+        if (enabled && speed.moving) toast("Xe đang chạy: bàn phím tạm ẩn, hãy dùng Nói")
+        else if (enabled && !speed.known) toast(SpeedMonitor.lastStatus + " → dùng bàn phím Android Auto")
         screenManager.push(
             SearchScreen(carContext, browser, store, typeIntoPage = intoPage, onVoice = { listen() }, initialQuery = initial),
         )
@@ -112,12 +115,9 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
         }
     }
 
-    private val speedListener = OnCarDataAvailableListener<Speed> { speed ->
-        val kmh = readKmh(speed.displaySpeedMetersPerSecond) ?: readKmh(speed.rawSpeedMetersPerSecond)
-        speedKnown = kmh != null
-        moving = kmh != null && kmh > 3
-        browser.moving = moving
-        if (moving && keyboard.isShown) {
+    private fun onSpeedChanged() {
+        browser.moving = speed.moving
+        if (speed.moving && keyboard.isShown) {
             closeKeyboard()
             toast("Xe đang chạy: đã ẩn bàn phím, hãy dùng Nói")
         }
@@ -127,12 +127,7 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onCreate(owner: LifecycleOwner) {
                 carContext.getCarService(AppManager::class.java).setSurfaceCallback(this@BrowserScreen)
-                try {
-                    carContext.getCarService(CarHardwareManager::class.java).carInfo
-                        .addSpeedListener(ContextCompat.getMainExecutor(carContext), speedListener)
-                } catch (e: Throwable) {
-                    // Xe không gửi tốc độ: không che hình
-                }
+                speed.start()
             }
 
             override fun onDestroy(owner: LifecycleOwner) {
@@ -140,10 +135,7 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
                 keyboard.hide()
                 media.release()
                 voice.stop()
-                try {
-                    carContext.getCarService(CarHardwareManager::class.java).carInfo.removeSpeedListener(speedListener)
-                } catch (e: Throwable) {
-                }
+                speed.stop()
                 carContext.getCarService(AppManager::class.java).setSurfaceCallback(null)
                 browser.release()
             }
@@ -266,11 +258,6 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
         Action.Builder().setTitle(title).setIcon(icon(res)).setOnClickListener { onClick() }.build()
 
     private fun toast(text: String) = CarToast.makeText(carContext, text, CarToast.LENGTH_SHORT).show()
-
-    private fun readKmh(value: CarValue<Float>): Int? {
-        val v = value.value
-        return if (value.status == CarValue.STATUS_SUCCESS && v != null) (v * 3.6f).toInt() else null
-    }
 
     // ------------------------------------------------------ SurfaceCallback
 
