@@ -14,8 +14,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unpack source
         run: |
-          echo "a0178ebb4b3b03cff82d33879877312dd129dde8837e0ec161ee277a9b545f81  src.b64" | sha256sum -c -
-          base64 -d src.b64 > src.tar.xz
+          tr -d '\r\n ' < src.b64 > clean.b64
+          echo "a0178ebb4b3b03cff82d33879877312dd129dde8837e0ec161ee277a9b545f81  clean.b64" | sha256sum -c -
+          base64 -d clean.b64 > src.tar.xz
           mkdir project && tar -xJf src.tar.xz -C project
       - uses: actions/setup-java@v4
         with:
