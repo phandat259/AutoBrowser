@@ -1,6 +1,7 @@
 package com.autobrowser.car
 
 import android.graphics.Rect
+import android.widget.FrameLayout
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.OnBackPressedCallback
@@ -51,22 +52,57 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
     private val media = MediaControl(carContext, browser)
     private val ui = Handler(Looper.getMainLooper())
 
+    // ---- Bàn phím lớn của app (chỉ khi xe đứng yên) ----
+    private var speedKnown = false
+    private var moving = false
+    private var typeIntoPageTarget = false
+    private val keyboard = CarKeyboard(
+        onSubmit = { q -> submitTyped(q) },
+        onClose = { closeKeyboard() },
+    )
+
+    /** Mở chỗ gõ chữ: bàn phím lớn của app nếu bật và xe đứng yên, không thì bàn phím Android Auto. */
+    private fun openTyping(initial: String, intoPage: Boolean) {
+        if (CarKeyboard.isEnabled(carContext) && speedKnown && !moving) {
+            val wv = browser.webView
+            val root = wv?.parent as? FrameLayout
+            if (wv != null && root != null) {
+                if (browser.isFullscreen) browser.exitFullscreen()
+                typeIntoPageTarget = intoPage
+                val hint = if (!intoPage && browser.isYouTube) "Tìm bài hát, video trên YouTube…" else if (intoPage) "Nhập chữ…" else "Tìm trên Google hoặc nhập địa chỉ…"
+                keyboard.show(root, Rect(wv.left, wv.top, wv.right, wv.bottom), initial, hint)
+                invalidate()
+                return
+            }
+        }
+        if (CarKeyboard.isEnabled(carContext) && moving) toast("Xe đang chạy: bàn phím tạm ẩn, hãy dùng Nói")
+        else if (CarKeyboard.isEnabled(carContext) && !speedKnown) toast("Xe chưa gửi tốc độ nên dùng bàn phím Android Auto")
+        screenManager.push(
+            SearchScreen(carContext, browser, store, typeIntoPage = intoPage, onVoice = { listen() }, initialQuery = initial),
+        )
+    }
+
+    private fun submitTyped(q: String) {
+        closeKeyboard()
+        if (q.isBlank()) return
+        if (typeIntoPageTarget) browser.typeIntoPage(q, submit = true) else browser.search(q)
+    }
+
+    private fun closeKeyboard() {
+        if (!keyboard.isShown) return
+        keyboard.hide()
+        invalidate()
+    }
+
     /** Mở bàn phím lớn của xe để nhập vào ô vừa chạm trên trang. */
     private fun openInputSearch(value: String) {
-        if (screenManager.top !== this || browser.isFullscreen) return
-        screenManager.push(
-            SearchScreen(
-                carContext, browser, store,
-                typeIntoPage = !browser.isYouTube,
-                onVoice = { listen() },
-                initialQuery = value,
-            ),
-        )
+        if (screenManager.top !== this || browser.isFullscreen || keyboard.isShown) return
+        openTyping(value, intoPage = !browser.isYouTube)
     }
 
     /** Sau mỗi lần chạm: nếu vừa chạm vào ô nhập chữ trên trang thì mở bàn phím của xe. */
     private fun checkFocusedInput() {
-        if (screenManager.top !== this || browser.isFullscreen) return
+        if (screenManager.top !== this || browser.isFullscreen || keyboard.isShown) return
         browser.webView?.evaluateJavascript(FOCUS_CHECK_JS) { raw ->
             val s = try { JSONArray("[$raw]").optString(0, "") } catch (e: Exception) { "" }
             if (s.startsWith("1|")) {
@@ -78,7 +114,13 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
 
     private val speedListener = OnCarDataAvailableListener<Speed> { speed ->
         val kmh = readKmh(speed.displaySpeedMetersPerSecond) ?: readKmh(speed.rawSpeedMetersPerSecond)
-        browser.moving = kmh != null && kmh > 3
+        speedKnown = kmh != null
+        moving = kmh != null && kmh > 3
+        browser.moving = moving
+        if (moving && keyboard.isShown) {
+            closeKeyboard()
+            toast("Xe đang chạy: đã ẩn bàn phím, hãy dùng Nói")
+        }
     }
 
     init {
@@ -95,6 +137,7 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
 
             override fun onDestroy(owner: LifecycleOwner) {
                 ui.removeCallbacksAndMessages(null)
+                keyboard.hide()
                 media.release()
                 voice.stop()
                 try {
@@ -109,13 +152,24 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
         // Nút "quay lại" của xe: thoát toàn màn hình → lùi trang trước → thoát ứng dụng.
         carContext.onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (keyboard.isShown) { closeKeyboard(); return }
                 if (!browser.goBack()) carContext.finishCarApp()
             }
         })
     }
 
     override fun onGetTemplate(): Template {
+        if (keyboard.isShown) return keyboardTemplate()
         return if (browser.isFullscreen) fullscreenTemplate() else normalTemplate()
+    }
+
+    /** Khi bàn phím lớn đang mở: chỉ nút Đóng và Nói. */
+    private fun keyboardTemplate(): Template {
+        val actions = ActionStrip.Builder()
+            .addAction(titled("Đóng bàn phím", R.drawable.ic_close) { closeKeyboard() })
+            .addAction(titled("Nói", R.drawable.ic_mic) { closeKeyboard(); listen() })
+            .build()
+        return NavigationTemplate.Builder().setActionStrip(actions).build()
     }
 
     /** Toàn màn hình (video YouTube): chỉ vài nút gọn. Chạm vào video = phát/dừng. */
@@ -172,9 +226,7 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
         return builder.build()
     }
 
-    fun openKeyboardSearch() {
-        screenManager.push(SearchScreen(carContext, browser, store, typeIntoPage = false, onVoice = { listen() }))
-    }
+    fun openKeyboardSearch() = openTyping("", intoPage = false)
 
     /** Tìm bằng giọng nói: đang ở YouTube thì tìm trên YouTube, còn lại tìm Google. */
     fun listen() {
@@ -233,13 +285,16 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
 
     override fun onStableAreaChanged(stableArea: Rect) {}
 
-    override fun onScroll(distanceX: Float, distanceY: Float) = browser.scroll(distanceX, distanceY)
+    override fun onScroll(distanceX: Float, distanceY: Float) {
+        if (!keyboard.isShown) browser.scroll(distanceX, distanceY)
+    }
 
     override fun onFling(velocityX: Float, velocityY: Float) = browser.fling(velocityX, velocityY)
 
     override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) = browser.scale(scaleFactor)
 
     override fun onClick(x: Float, y: Float) {
+        if (keyboard.dispatchClick(x, y)) return
         browser.click(x, y)
         ui.removeCallbacksAndMessages(FOCUS_TOKEN)
         ui.postAtTime({ checkFocusedInput() }, FOCUS_TOKEN, android.os.SystemClock.uptimeMillis() + 450)
