@@ -1,6 +1,8 @@
 package com.autobrowser.car
 
 import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.OnBackPressedCallback
 import androidx.car.app.AppManager
 import androidx.car.app.CarContext
@@ -24,6 +26,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.autobrowser.R
 import com.autobrowser.common.BrowserStore
+import org.json.JSONArray
 
 /** Màn hình chính trên xe: trang web chiếm toàn màn hình, các nút điều khiển nổi bên trên. */
 class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallback {
@@ -41,20 +44,37 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
         }
 
         // Chạm vào ô tìm kiếm / ô nhập trên trang → mở ngay bàn phím của xe
-        override fun onInputFocused(hint: String, value: String) {
-            if (screenManager.top !== this@BrowserScreen) return
-            screenManager.push(
-                SearchScreen(
-                    carContext, browser, store,
-                    typeIntoPage = !browser.isYouTube,
-                    onVoice = { listen() },
-                    initialQuery = value,
-                ),
-            )
-        }
+        override fun onInputFocused(hint: String, value: String) = openInputSearch(value)
     }
 
     val voice = VoiceSearch(carContext)
+    private val media = MediaControl(carContext, browser)
+    private val ui = Handler(Looper.getMainLooper())
+
+    /** Mở bàn phím lớn của xe để nhập vào ô vừa chạm trên trang. */
+    private fun openInputSearch(value: String) {
+        if (screenManager.top !== this || browser.isFullscreen) return
+        screenManager.push(
+            SearchScreen(
+                carContext, browser, store,
+                typeIntoPage = !browser.isYouTube,
+                onVoice = { listen() },
+                initialQuery = value,
+            ),
+        )
+    }
+
+    /** Sau mỗi lần chạm: nếu vừa chạm vào ô nhập chữ trên trang thì mở bàn phím của xe. */
+    private fun checkFocusedInput() {
+        if (screenManager.top !== this || browser.isFullscreen) return
+        browser.webView?.evaluateJavascript(FOCUS_CHECK_JS) { raw ->
+            val s = try { JSONArray("[$raw]").optString(0, "") } catch (e: Exception) { "" }
+            if (s.startsWith("1|")) {
+                browser.webView?.evaluateJavascript("document.activeElement&&document.activeElement.blur();", null)
+                openInputSearch(s.substringAfter("1|"))
+            }
+        }
+    }
 
     private val speedListener = OnCarDataAvailableListener<Speed> { speed ->
         val kmh = readKmh(speed.displaySpeedMetersPerSecond) ?: readKmh(speed.rawSpeedMetersPerSecond)
@@ -74,6 +94,8 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
             }
 
             override fun onDestroy(owner: LifecycleOwner) {
+                ui.removeCallbacksAndMessages(null)
+                media.release()
                 voice.stop()
                 try {
                     carContext.getCarService(CarHardwareManager::class.java).carInfo.removeSpeedListener(speedListener)
@@ -101,6 +123,7 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
         val actions = ActionStrip.Builder()
             .addAction(titled("Thoát", R.drawable.ic_fullscreen_exit) { browser.exitFullscreen() })
             .addAction(titled("Phát/Dừng", R.drawable.ic_play_pause) { browser.playPause() })
+            .addAction(titled("Bài sau", R.drawable.ic_skip_next) { media.next() })
             .addAction(titled("Nói", R.drawable.ic_mic) { browser.exitFullscreen(); listen() })
             .build()
         return NavigationTemplate.Builder()
@@ -128,6 +151,7 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
             .addAction(iconAction(if (browser.isLoading) R.drawable.ic_close else R.drawable.ic_refresh) {
                 browser.reloadOrStop()
             })
+            .addAction(iconAction(R.drawable.ic_skip_next) { media.next() })
             .build()
 
         val builder = NavigationTemplate.Builder()
@@ -172,6 +196,11 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
                 status = null
                 CarToast.makeText(carContext, message, CarToast.LENGTH_LONG).show()
                 invalidate()
+                // Không nhận được giọng nói qua điện thoại → mở ô tìm kiếm của Android Auto,
+                // nơi có nút micro của chính Android Auto (dùng được cả khi đang lái).
+                if (!message.startsWith("Hãy nhìn điện thoại") && screenManager.top === this) {
+                    screenManager.push(SearchScreen(carContext, browser, store, typeIntoPage = false, onVoice = null))
+                }
             },
         )
     }
@@ -210,5 +239,17 @@ class BrowserScreen(carContext: CarContext) : Screen(carContext), SurfaceCallbac
 
     override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) = browser.scale(scaleFactor)
 
-    override fun onClick(x: Float, y: Float) = browser.click(x, y)
+    override fun onClick(x: Float, y: Float) {
+        browser.click(x, y)
+        ui.removeCallbacksAndMessages(FOCUS_TOKEN)
+        ui.postAtTime({ checkFocusedInput() }, FOCUS_TOKEN, android.os.SystemClock.uptimeMillis() + 450)
+    }
+
+    companion object {
+        private val FOCUS_TOKEN = Any()
+        private const val FOCUS_CHECK_JS =
+            "(function(){var t=document.activeElement;" +
+                "var ed=t&&(t.isContentEditable||t.tagName==='TEXTAREA'||(t.tagName==='INPUT'&&!/^(button|submit|checkbox|radio|file|image|reset|hidden|range|color)$/i.test(t.type)));" +
+                "return ed?'1|'+(t.value||''):'0';})()"
+    }
 }
